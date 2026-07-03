@@ -144,6 +144,16 @@ async function getUnfollowers() {
   });
 }
 
+async function getSnapshot() {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FOLLOWER_STORE, 'readonly');
+    const req = tx.objectStore(FOLLOWER_STORE).get('snapshot');
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = e => reject(e.target.error);
+  });
+}
+
 // ── Port connections (keep service worker alive) ─────────────────────────────
 
 chrome.runtime.onConnect.addListener(port => {
@@ -189,8 +199,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
     return true;
   }
   if (msg.type === 'GET_UNFOLLOWERS') {
-    getUnfollowers()
-      .then(list => respond({ ok: true, list }))
+    Promise.all([getUnfollowers(), getSnapshot()])
+      .then(([list, snap]) => respond({
+        ok: true,
+        list,
+        snapshot: snap ? { count: snap.handles.length, date: snap.date } : null,
+      }))
       .catch(e => respond({ ok: false, error: e.message }));
     return true;
   }

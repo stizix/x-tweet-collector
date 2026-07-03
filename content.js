@@ -246,6 +246,15 @@ window.addEventListener('popstate', onNavigate);
 // Polling fallback — catches any navigation method we might have missed
 setInterval(onNavigate, 800);
 
+// Closing the tab (or hard navigation) from the followers page would skip
+// onNavigate entirely — finalize the snapshot before the page goes away.
+window.addEventListener('pagehide', () => {
+  if (onFollowersPage() && SESSION_HANDLES.size > 0) {
+    send({ type: 'FINALIZE_FOLLOWERS' });
+    SESSION_HANDLES.clear();
+  }
+});
+
 // ── Observers ────────────────────────────────────────────────────────────────
 
 // MutationObserver — followers scraped immediately (cells are short-lived in

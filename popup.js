@@ -14,10 +14,17 @@ chrome.runtime.sendMessage({ type: 'COUNT' }, res => {
 });
 
 chrome.runtime.sendMessage({ type: 'GET_UNFOLLOWERS' }, res => {
+  const scanInfo = document.getElementById('scan-info');
+  if (res && res.ok) {
+    scanInfo.textContent = res.snapshot
+      ? `Last scan: ${res.snapshot.count.toLocaleString()} followers · ${new Date(res.snapshot.date).toLocaleDateString('en', { month: 'short', day: 'numeric' })}`
+      : 'No scan yet — visit your followers page and scroll to the bottom';
+  }
+
   if (!res || !res.ok || res.list.length === 0) {
     unfollowStat.textContent = '0';
     unfollowSub.textContent = res && res.ok
-      ? 'Scroll your followers page to start tracking'
+      ? (res.snapshot ? 'No unfollows since last scan' : 'Scroll your followers page to start tracking')
       : 'Could not read data';
     return;
   }
