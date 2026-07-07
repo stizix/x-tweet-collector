@@ -206,7 +206,10 @@ function onFollowersPage() {
 }
 
 function collectVisibleFollowers(into) {
-  document.querySelectorAll('[data-testid="UserCell"]').forEach(cell => {
+  // Scope to the primary column — the "You might like" sidebar also uses
+  // UserCell and would pollute the roster with people who don't follow you
+  const col = document.querySelector('[data-testid="primaryColumn"]') || document;
+  col.querySelectorAll('[data-testid="UserCell"]').forEach(cell => {
     const link = cell.querySelector('a[href^="/"]');
     if (!link) return;
     const seg = link.getAttribute('href').split('/')[1];
@@ -224,14 +227,25 @@ async function runScan(btn) {
   let idleRounds = 0;
   let iterations = 0;
 
-  // Auto-scroll until the list stops growing (4 quiet rounds) or hard cap
-  while (idleRounds < 4 && iterations < 500) {
+  // Start from the top so no one above the current position is missed
+  window.scrollTo(0, 0);
+  await new Promise(r => setTimeout(r, 600));
+
+  // The list is virtualized: only cells near the viewport exist in the DOM.
+  // Jumping straight to the bottom would skip everyone in between — scroll
+  // by ~3/4 viewport steps and collect at every stop.
+  while (idleRounds < 6 && iterations < 3000) {
     const before = handles.size;
     collectVisibleFollowers(handles);
-    window.scrollTo(0, document.documentElement.scrollHeight);
-    await new Promise(r => setTimeout(r, 700));
+    window.scrollBy(0, Math.round(window.innerHeight * 0.75));
+    await new Promise(r => setTimeout(r, 400));
     collectVisibleFollowers(handles);
-    idleRounds = handles.size === before ? idleRounds + 1 : 0;
+
+    const atBottom = window.scrollY + window.innerHeight
+      >= document.documentElement.scrollHeight - 50;
+    // Only count a round as idle once we've hit the bottom AND nothing new
+    // appeared — scrollHeight keeps growing while X loads more pages
+    idleRounds = (handles.size === before && atBottom) ? idleRounds + 1 : 0;
     iterations++;
     btn.textContent = `Scanning… ${handles.size}`;
   }
