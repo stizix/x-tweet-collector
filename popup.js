@@ -44,6 +44,22 @@ chrome.runtime.sendMessage({ type: 'GET_UNFOLLOWERS' }, res => {
   }).join('');
 });
 
+// ── Reset roster ──────────────────────────────────────────────────────────────
+
+document.getElementById('reset-roster').addEventListener('click', e => {
+  e.preventDefault();
+  if (!confirm('Clear the follower roster and unfollower history? Tweet data is kept.')) return;
+  chrome.runtime.sendMessage({ type: 'RESET_FOLLOWERS' }, res => {
+    if (res && res.ok) {
+      unfollowStat.textContent = '0';
+      unfollowSub.textContent = 'Scroll your followers page to start tracking';
+      unfollowList.innerHTML = '';
+      document.getElementById('scan-info').textContent =
+        'No scan yet — visit your followers page and scroll to the bottom';
+    }
+  });
+});
+
 // ── Export ────────────────────────────────────────────────────────────────────
 
 exportBtn.addEventListener('click', () => {

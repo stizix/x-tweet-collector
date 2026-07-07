@@ -182,6 +182,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
       .catch(e => respond({ ok: false, error: e.message }));
     return true;
   }
+  if (msg.type === 'RESET_FOLLOWERS') {
+    openDB().then(db => {
+      const tx = db.transaction(FOLLOWER_STORE, 'readwrite');
+      tx.objectStore(FOLLOWER_STORE).clear();
+      tx.oncomplete = () => respond({ ok: true });
+      tx.onerror = e => respond({ ok: false, error: e.target.error.message });
+    }).catch(e => respond({ ok: false, error: e.message }));
+    return true;
+  }
   if (msg.type === 'GET_UNFOLLOWERS') {
     getRoster()
       .then(roster => {
