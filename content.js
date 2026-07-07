@@ -1,4 +1,4 @@
-// Silent content script — scrapes tweet data from x.com DOM
+// XRay content script — silent tweet scraper + follower scanner
 
 const SEEN = new Set();
 
@@ -16,7 +16,7 @@ function parseCompact(str) {
 
 function parseAriaCount(el) {
   if (!el) return 0;
-  // aria-label is most reliable: "42 replies, Reply to this tweet"
+  // aria-label is most reliable: "6 Replies. Reply"
   const label = el.getAttribute('aria-label') || '';
   const m = label.match(/^([\d,]+)/);
   if (m) return parseInt(m[1].replace(/,/g, ''), 10);
@@ -67,12 +67,6 @@ function getTimestamp(article) {
   return t ? t.getAttribute('datetime') : null;
 }
 
-function parseGroupLabel(label, keyword) {
-  // Format: "6 replies, 7 likes, 110 views"
-  const m = label.match(new RegExp('(\\d[\\d,]*)\\s+' + keyword, 'i'));
-  return m ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
-}
-
 function hasMedia(article) {
   return !!(
     article.querySelector('[data-testid="tweetPhoto"]') ||
@@ -86,11 +80,16 @@ function isQuoteTweet(article) {
   return !!(article.querySelector('[role="blockquote"]'));
 }
 
+function parseGroupLabel(label, keyword) {
+  // Format: "6 replies, 7 likes, 110 views"
+  const m = label.match(new RegExp('(\\d[\\d,]*)\\s+' + keyword, 'i'));
+  return m ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
+}
+
 function getEngagement(article) {
   // Primary: the [role="group"] wrapper has a combined aria-label with all counts.
-  // Confirmed format: "6 replies, 7 likes, 110 views"
   // Retweets are omitted from the group label when count is 0, so always read
-  // [data-testid="retweet"] separately. Format there: "0 reposts. Repost"
+  // [data-testid="retweet"] separately.
   const group = article.querySelector('[role="group"][aria-label]');
   const groupLabel = group ? group.getAttribute('aria-label') : '';
 
@@ -116,9 +115,9 @@ function getTopReplies(mainTweetId) {
   const idx = all.findIndex(a => getTweetId(a) === mainTweetId);
   if (idx < 0) return [];
   return all.slice(idx + 1, idx + 6).map(a => ({
-    tweet_id: getTweetId(a),
-    handle:   getHandle(a),
-    text:     getText(a),
+    tweet_id:   getTweetId(a),
+    handle:     getHandle(a),
+    text:       getText(a),
     posted_at:  getTimestamp(a),
     ...getEngagement(a),
     has_media:  hasMedia(a),
@@ -126,16 +125,16 @@ function getTopReplies(mainTweetId) {
   })).filter(r => r.tweet_id);
 }
 
-// ── Main scraper ─────────────────────────────────────────────────────────────
+// ── Main tweet scraper ────────────────────────────────────────────────────────
 
 function parseTweet(article) {
   const tweet_id = getTweetId(article);
   if (!tweet_id) return null;
   return {
     tweet_id,
-    handle:      getHandle(article),
-    text:        getText(article),
-    posted_at:   getTimestamp(article),
+    handle:       getHandle(article),
+    text:         getText(article),
+    posted_at:    getTimestamp(article),
     collected_at: new Date().toISOString(),
     ...getEngagement(article),
     has_media:    hasMedia(article),
@@ -146,11 +145,14 @@ function parseTweet(article) {
 }
 
 // ── Port connection (keeps service worker alive) ──────────────────────────────
+
 let port = null;
+let onPortMessage = null; // set by the follower scanner while a scan runs
 
 function getPort() {
   if (port) return port;
-  port = chrome.runtime.connect({ name: 'tweet-collector' });
+  port = chrome.runtime.connect({ name: 'xray' });
+  port.onMessage.addListener(msg => { if (onPortMessage) onPortMessage(msg); });
   port.onDisconnect.addListener(() => {
     port = null;
     // Service worker was killed — reconnect after a short delay
@@ -169,7 +171,6 @@ function send(msg) {
   }
 }
 
-// Open connection immediately on page load
 getPort();
 
 function scrapeArticle(article) {
@@ -177,14 +178,14 @@ function scrapeArticle(article) {
   if (!id) return;
 
   // On a thread page (/status/MAINID), only process the main tweet.
-  // Reply articles on that page must NOT be saved as standalone records —
-  // they're embedded in top_replies[] of the main tweet instead.
+  // Reply articles must NOT be saved as standalone records — they're
+  // embedded in top_replies[] of the main tweet instead.
   const threadMatch = window.location.pathname.match(/\/status\/(\d+)/);
   const mainId = threadMatch ? threadMatch[1] : null;
   if (mainId && id !== mainId) return;
 
-  // On a thread page, always re-scrape the main tweet so top_replies
-  // gets updated as replies load in asynchronously after the initial render.
+  // Always re-scrape the thread main tweet so top_replies gets updated
+  // as replies load in asynchronously after the initial render.
   const isThreadMain = mainId === id;
   if (SEEN.has(id) && !isThreadMain) return;
 
@@ -194,83 +195,112 @@ function scrapeArticle(article) {
   send({ type: 'SAVE_TWEET', data });
 }
 
-function scrapeAll() {
+function scrapeTweets() {
   document.querySelectorAll('article[data-testid="tweet"]').forEach(scrapeArticle);
-  scrapeFollowers();
 }
 
-// ── Followers tracker ─────────────────────────────────────────────────────────
-
-const SESSION_HANDLES = new Set();
+// ── Follower scanner — explicit button, auto-scroll, full diff ────────────────
 
 function onFollowersPage() {
   return /\/[^/]+\/followers/.test(window.location.pathname);
 }
 
-function scrapeFollowers() {
-  if (!onFollowersPage()) return;
+function collectVisibleFollowers(into) {
   document.querySelectorAll('[data-testid="UserCell"]').forEach(cell => {
     const link = cell.querySelector('a[href^="/"]');
     if (!link) return;
     const seg = link.getAttribute('href').split('/')[1];
-    if (!seg) return;
-    const handle = '@' + seg;
-    if (SESSION_HANDLES.has(handle)) return;
-    SESSION_HANDLES.add(handle);
-    send({ type: 'ADD_FOLLOWER', handle });
+    if (seg) into.add('@' + seg);
   });
 }
 
-// Detect SPA navigation — finalize snapshot when leaving followers page
-let lastPath = location.pathname;
+let scanning = false;
 
-function onNavigate() {
-  const newPath = location.pathname;
-  if (newPath === lastPath) return;
-  const wasFollowers = /\/[^/]+\/followers/.test(lastPath);
-  const isFollowers  = /\/[^/]+\/followers/.test(newPath);
-  if (wasFollowers && !isFollowers && SESSION_HANDLES.size > 0) {
-    send({ type: 'FINALIZE_FOLLOWERS' });
-    SESSION_HANDLES.clear();
+async function runScan(btn) {
+  scanning = true;
+  btn.disabled = true;
+
+  const handles = new Set();
+  let idleRounds = 0;
+  let iterations = 0;
+
+  // Auto-scroll until the list stops growing (4 quiet rounds) or hard cap
+  while (idleRounds < 4 && iterations < 500) {
+    const before = handles.size;
+    collectVisibleFollowers(handles);
+    window.scrollTo(0, document.documentElement.scrollHeight);
+    await new Promise(r => setTimeout(r, 700));
+    collectVisibleFollowers(handles);
+    idleRounds = handles.size === before ? idleRounds + 1 : 0;
+    iterations++;
+    btn.textContent = `Scanning… ${handles.size}`;
   }
-  lastPath = newPath;
+
+  window.scrollTo(0, 0);
+
+  // Send the complete list in ONE message — immune to SW restarts mid-scan
+  const result = await new Promise(resolve => {
+    const timeout = setTimeout(() => resolve(null), 8000);
+    onPortMessage = msg => {
+      if (msg.type === 'SCAN_RESULT') {
+        clearTimeout(timeout);
+        onPortMessage = null;
+        resolve(msg);
+      }
+    };
+    send({ type: 'SCAN_FOLLOWERS', handles: [...handles] });
+  });
+
+  btn.textContent = result
+    ? `✓ ${result.total} followers · +${result.added} · −${result.lost}`
+    : `✓ ${handles.size} collected`;
+
+  setTimeout(() => {
+    btn.textContent = 'Scan followers';
+    btn.disabled = false;
+    scanning = false;
+  }, 6000);
 }
 
-// Intercept pushState AND replaceState — X.com uses both
-const _push    = history.pushState.bind(history);
-const _replace = history.replaceState.bind(history);
-history.pushState    = (...args) => { _push(...args);    onNavigate(); };
-history.replaceState = (...args) => { _replace(...args); onNavigate(); };
-window.addEventListener('popstate', onNavigate);
+function ensureScanButton() {
+  const existing = document.getElementById('xray-scan-btn');
 
-// Polling fallback — catches any navigation method we might have missed
-setInterval(onNavigate, 800);
-
-// Closing the tab (or hard navigation) from the followers page would skip
-// onNavigate entirely — finalize the snapshot before the page goes away.
-window.addEventListener('pagehide', () => {
-  if (onFollowersPage() && SESSION_HANDLES.size > 0) {
-    send({ type: 'FINALIZE_FOLLOWERS' });
-    SESSION_HANDLES.clear();
+  if (!onFollowersPage()) {
+    if (existing && !scanning) existing.remove();
+    return;
   }
-});
+  if (existing) return;
+
+  const btn = document.createElement('button');
+  btn.id = 'xray-scan-btn';
+  btn.textContent = 'Scan followers';
+  btn.style.cssText = [
+    'position:fixed', 'bottom:24px', 'right:24px', 'z-index:99999',
+    'padding:10px 18px', 'border:none', 'border-radius:24px',
+    'background:#1d9bf0', 'color:#fff',
+    'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+    'font-size:13px', 'font-weight:700', 'cursor:pointer',
+    'box-shadow:0 4px 14px rgba(29,155,240,.45)',
+  ].join(';');
+  btn.addEventListener('click', () => { if (!scanning) runScan(btn); });
+  document.body.appendChild(btn);
+}
 
 // ── Observers ────────────────────────────────────────────────────────────────
 
-// MutationObserver — followers scraped immediately (cells are short-lived in
-// virtual scroll), tweets debounced 400ms (need time to finish rendering).
+// MutationObserver — tweets debounced 400ms (need time to finish rendering),
+// scan button checked on every mutation (SPA navigation adds/removes pages)
 let debounce;
 const observer = new MutationObserver(() => {
-  scrapeFollowers();
+  ensureScanButton();
   clearTimeout(debounce);
-  debounce = setTimeout(() => {
-    document.querySelectorAll('article[data-testid="tweet"]').forEach(scrapeArticle);
-  }, 400);
+  debounce = setTimeout(scrapeTweets, 400);
 });
 observer.observe(document.body, { childList: true, subtree: true });
 
 // Initial pass
-scrapeAll();
+scrapeTweets();
+ensureScanButton();
 
 // Detect reply button clicks → label tweet as replied
 document.addEventListener('click', e => {

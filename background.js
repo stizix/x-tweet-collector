@@ -1,7 +1,7 @@
-// Service worker — IndexedDB + port connection (keep-alive)
+// XRay service worker — IndexedDB + port connection (keep-alive)
 
 const DB_NAME = 'tweet_collector';
-const DB_VERSION = 2; // bumped for follower_store
+const DB_VERSION = 2;
 const STORE = 'tweets';
 const FOLLOWER_STORE = 'follower_store';
 
@@ -84,71 +84,60 @@ async function countTweets() {
   });
 }
 
-// ── Followers ────────────────────────────────────────────────────────────────
+// ── Follower roster ───────────────────────────────────────────────────────────
+// One persistent document: { id: 'roster', followers: { '@handle': record },
+// last_scan, active_count }. Followers are never deleted — people who
+// disappear are marked status:'lost' with a timestamp; refollows reactivate.
 
-// In-memory accumulator — restored from chrome.storage.session on SW restart
-const currentSession = new Set();
-chrome.storage.session.get(['follower_session']).then(r => {
-  (r.follower_session || []).forEach(h => currentSession.add(h));
-});
-
-async function finalizeFollowers() {
-  if (currentSession.size === 0) return [];
+async function updateRoster(handles) {
   const db = await openDB();
+  const now = new Date().toISOString();
+  const scanned = new Set(handles);
 
-  const prevSnapshot = await new Promise((resolve, reject) => {
-    const tx = db.transaction(FOLLOWER_STORE, 'readonly');
-    const req = tx.objectStore(FOLLOWER_STORE).get('snapshot');
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = e => reject(e.target.error);
-  });
-
-  const prevHandles = new Set(prevSnapshot ? prevSnapshot.handles : []);
-  const newHandles  = new Set(currentSession);
-
-  // Unfollowers = were in last snapshot, missing from current session
-  const newUnfollowers = [...prevHandles]
-    .filter(h => !newHandles.has(h))
-    .map(h => ({ handle: h, detected_at: new Date().toISOString() }));
-
-  await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const tx = db.transaction(FOLLOWER_STORE, 'readwrite');
     const store = tx.objectStore(FOLLOWER_STORE);
+    let summary = null;
 
-    store.put({ id: 'snapshot', handles: [...newHandles], date: new Date().toISOString() });
+    const get = store.get('roster');
+    get.onsuccess = () => {
+      const roster = (get.result && get.result.followers) || {};
+      let added = 0, lost = 0;
 
-    const getUnf = store.get('unfollowers');
-    getUnf.onsuccess = () => {
-      const existing = getUnf.result ? getUnf.result.list : [];
-      const existingHandles = new Set(existing.map(u => u.handle));
-      // Don't duplicate — only append unfollowers not already recorded
-      const toAdd = newUnfollowers.filter(u => !existingHandles.has(u.handle));
-      store.put({ id: 'unfollowers', list: [...existing, ...toAdd] });
+      for (const h of scanned) {
+        if (!roster[h]) {
+          roster[h] = { first_seen: now, status: 'active' };
+          added++;
+        } else if (roster[h].status === 'lost') {
+          // Refollowed — reactivate
+          roster[h].status = 'active';
+          delete roster[h].lost_at;
+          added++;
+        }
+      }
+
+      for (const [h, rec] of Object.entries(roster)) {
+        if (rec.status === 'active' && !scanned.has(h)) {
+          rec.status = 'lost';
+          rec.lost_at = now;
+          lost++;
+        }
+      }
+
+      summary = { total: scanned.size, added, lost };
+      store.put({ id: 'roster', followers: roster, last_scan: now, active_count: scanned.size });
     };
 
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => resolve(summary);
     tx.onerror = e => reject(e.target.error);
   });
-
-  currentSession.clear();
-  return newUnfollowers;
 }
 
-async function getUnfollowers() {
+async function getRoster() {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(FOLLOWER_STORE, 'readonly');
-    const req = tx.objectStore(FOLLOWER_STORE).get('unfollowers');
-    req.onsuccess = () => resolve(req.result ? req.result.list : []);
-    req.onerror = e => reject(e.target.error);
-  });
-}
-
-async function getSnapshot() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(FOLLOWER_STORE, 'readonly');
-    const req = tx.objectStore(FOLLOWER_STORE).get('snapshot');
+    const req = tx.objectStore(FOLLOWER_STORE).get('roster');
     req.onsuccess = () => resolve(req.result || null);
     req.onerror = e => reject(e.target.error);
   });
@@ -160,25 +149,20 @@ chrome.runtime.onConnect.addListener(port => {
   port.onMessage.addListener(async msg => {
     if (msg.type === 'SAVE_TWEET') {
       try { await saveTweet(msg.data); }
-      catch (e) { console.error('[collector] saveTweet', e); }
+      catch (e) { console.error('[xray] saveTweet', e); }
     }
     if (msg.type === 'MARK_REPLIED') {
       try { await markReplied(msg.tweetId); }
-      catch (e) { console.error('[collector] markReplied', e); }
+      catch (e) { console.error('[xray] markReplied', e); }
     }
-    if (msg.type === 'ADD_FOLLOWER') {
-      currentSession.add(msg.handle);
-      // Persist so session survives service worker restarts
-      chrome.storage.session.set({ follower_session: [...currentSession] });
-    }
-    if (msg.type === 'FINALIZE_FOLLOWERS') {
+    if (msg.type === 'SCAN_FOLLOWERS') {
       try {
-        const unfollowers = await finalizeFollowers();
-        await chrome.storage.session.remove('follower_session');
-        if (unfollowers.length > 0) {
-          console.log('[xray] New unfollowers:', unfollowers.map(u => u.handle));
-        }
-      } catch (e) { console.error('[xray] finalizeFollowers', e); }
+        const summary = await updateRoster(msg.handles);
+        port.postMessage({ type: 'SCAN_RESULT', ...summary });
+      } catch (e) {
+        console.error('[xray] updateRoster', e);
+        port.postMessage({ type: 'SCAN_RESULT', total: msg.handles.length, added: 0, lost: 0 });
+      }
     }
   });
 });
@@ -199,12 +183,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
     return true;
   }
   if (msg.type === 'GET_UNFOLLOWERS') {
-    Promise.all([getUnfollowers(), getSnapshot()])
-      .then(([list, snap]) => respond({
-        ok: true,
-        list,
-        snapshot: snap ? { count: snap.handles.length, date: snap.date } : null,
-      }))
+    getRoster()
+      .then(roster => {
+        if (!roster) { respond({ ok: true, list: [], snapshot: null }); return; }
+        const list = Object.entries(roster.followers)
+          .filter(([, rec]) => rec.status === 'lost')
+          .map(([handle, rec]) => ({ handle, detected_at: rec.lost_at }))
+          .sort((a, b) => a.detected_at.localeCompare(b.detected_at));
+        respond({
+          ok: true,
+          list,
+          snapshot: { count: roster.active_count, date: roster.last_scan },
+        });
+      })
       .catch(e => respond({ ok: false, error: e.message }));
     return true;
   }

@@ -10,7 +10,7 @@ Built by [@stizix](https://github.com/stizix)
 
 ## Features
 
-- **Unfollow tracker** — detects who stopped following you between sessions
+- **Unfollow tracker** — one click auto-scans your full followers list and detects who left, who's new, who came back
 - **Silent tweet collection** — captures engagement data as you scroll (text, likes, views, replies, retweets)
 - **Thread replies** — captures top 5 replies with their own stats when you open a thread
 - **Replied label** — marks tweets you engaged with (`replied: true`) for ML training
@@ -35,11 +35,10 @@ Built by [@stizix](https://github.com/stizix)
 
 ### Unfollow tracker
 1. Go to `x.com/YOUR_HANDLE/followers`
-2. Scroll all the way down
-3. Navigate away — XRay saves a snapshot automatically
-4. **Next visit**: it diffs against the previous snapshot → unfollowers appear in the popup
+2. Click the **Scan followers** button (bottom right) — XRay auto-scrolls the whole list and saves everyone to a persistent roster
+3. **Next scan**: anyone missing is marked as an unfollower (with the date), new followers are added, refollows are reactivated
 
-> First visit = reference snapshot. Unfollowers show up from the second visit onwards.
+> First scan = reference roster. Unfollowers show up from the second scan onwards — XRay can't see people who left before it ever saw them.
 
 ### Tweet collection
 Just browse X. Every tweet that appears on screen is silently captured.
